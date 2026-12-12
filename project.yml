@@ -3,14 +3,14 @@ name: DynamicIslandDemo
 options:
   bundleIdPrefix: com.mofang
   deploymentTarget:
-    iOS: "16.1"
+    iOS: "16.2"
   createIntermediateGroups: true
   generateEmptyDirectories: false
 
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    IPHONEOS_DEPLOYMENT_TARGET: "16.1"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.2"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
     CODE_SIGNING_REQUIRED: "NO"
