@@ -291,8 +291,14 @@ final class FramePump {
         let renderer = ImageRenderer(content: builder().frame(width: w, height: h))
         renderer.scale = scale
         renderer.isOpaque = true
-        guard let cg = renderer.cgImage else { return }
-        guard let sample = makeSampleBuffer(from: cg) else { return }
+        guard let cg = renderer.cgImage else {
+            print("frame render: cgImage nil")
+            return
+        }
+        guard let sample = makeSampleBuffer(from: cg) else {
+            print("frame render: sample buffer failed")
+            return
+        }
         if layer.status == .failed { layer.flush() }
         layer.enqueue(sample)
     }
@@ -302,9 +308,12 @@ final class FramePump {
         let h = Int(pixelSize.height)
         guard w > 0, h > 0 else { return nil }
 
+        // AVSampleBufferDisplayLayer 要求 IOSurface 背部存储，否则整帧渲成黑色
         let attrs: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
         ]
         var pbOut: CVPixelBuffer?
         let cs = CVPixelBufferCreate(kCFAllocatorDefault, w, h,
