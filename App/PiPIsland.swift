@@ -395,6 +395,7 @@ final class PiPIslandController: NSObject, ObservableObject,
         let p = AVPictureInPictureController(contentSource: source)
         p.delegate = self
         p.canStartPictureInPictureAutomaticallyFromInline = true
+        p.requiresLinearPlayback = true      // 去掉快进/快退 10 秒按钮
         pip = p
 
         attempts = 0
