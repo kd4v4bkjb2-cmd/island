@@ -49,7 +49,7 @@ struct ContentView: View {
             }
             .navigationTitle("实时活动控制台")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     NavigationLink("悬浮胶囊") { PiPIslandView() }
                 }
             }
@@ -58,10 +58,18 @@ struct ContentView: View {
 
     // MARK: - 配送
 
+    private func endAllDeliveryActivities() {
+        let alive = Activity<DeliveryAttributes>.activities
+        Task {
+            for act in alive {
+                await act.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
     func startDelivery() {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-
-        Task { await Activity<DeliveryAttributes>.activities.forEach { await $0.end(nil, dismissalPolicy: .immediate) } }
+        endAllDeliveryActivities()
 
         // 倒计时终点：创建时固定，之后不再变
         etaDate = Date().addingTimeInterval(28 * 60)
@@ -82,11 +90,9 @@ struct ContentView: View {
                                                     delivered: delivered,
                                                     minutesLeft: minutesLeft)
         do {
-            delivery = try Activity.request(
-                attributes: attrs,
-                content: ActivityContent(state: state, staleDate: etaDate),
-                pushType: nil
-            )
+            delivery = try Activity<DeliveryAttributes>.request(attributes: attrs,
+                                                                contentState: state,
+                                                                pushType: nil)
             startAutoAdvance()
         } catch {
             print("request failed: \(error)")
@@ -110,7 +116,8 @@ struct ContentView: View {
                                                     distance: distance,
                                                     delivered: delivered,
                                                     minutesLeft: minutesLeft)
-        Task { await delivery?.update(ActivityContent(state: state, staleDate: etaDate)) }
+        let act = delivery
+        Task { await act?.update(using: state) }
     }
 
     func markDelivered() {
@@ -127,21 +134,23 @@ struct ContentView: View {
                                                     distance: distance,
                                                     delivered: true,
                                                     minutesLeft: 0)
+        let act = delivery
         Task {
-            await delivery?.update(ActivityContent(state: state, staleDate: Date()))
+            await act?.update(using: state)
             // 送达后 30 秒自动收起卡片
             try? await Task.sleep(nanoseconds: 30 * 1_000_000_000)
-            await delivery?.end(nil, dismissalPolicy: .default)
-            delivery = nil
+            await act?.end(nil, dismissalPolicy: .default)
         }
+        delivery = nil
     }
 
     func endDelivery() {
         advanceTask?.cancel()
+        let act = delivery
         Task {
-            await delivery?.end(nil, dismissalPolicy: .immediate)
-            delivery = nil
+            await act?.end(nil, dismissalPolicy: .immediate)
         }
+        delivery = nil
     }
 
     /// App 在前台时每 6 秒自动推进一段，方便演示
@@ -161,29 +170,35 @@ struct ContentView: View {
     func startTimer() {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
-        Task { await Activity<TimerAttributes>.activities.forEach { await $0.end(nil, dismissalPolicy: .immediate) } }
+        let alive = Activity<TimerAttributes>.activities
+        Task {
+            for act in alive {
+                await act.end(nil, dismissalPolicy: .immediate)
+            }
+        }
 
         let attrs = TimerAttributes(totalSeconds: 300)
         let state = TimerAttributes.ContentState(endDate: Date().addingTimeInterval(300), label: "泡面")
         do {
-            timer = try Activity.request(
-                attributes: attrs,
-                content: ActivityContent(state: state, staleDate: nil),
-                pushType: nil
-            )
+            timer = try Activity<TimerAttributes>.request(attributes: attrs,
+                                                          contentState: state,
+                                                          pushType: nil)
         } catch {
             print("request failed: \(error)")
         }
     }
 
     func endTimer() {
+        let act = timer
         Task {
-            await timer?.end(nil, dismissalPolicy: .immediate)
-            timer = nil
+            await act?.end(nil, dismissalPolicy: .immediate)
         }
+        timer = nil
     }
 }
 
-#Preview {
-    ContentView()
+struct ContentView_Previews: PreviewProvider {
+    static var previews: some View {
+        ContentView()
+    }
 }
