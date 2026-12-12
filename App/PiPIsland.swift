@@ -253,11 +253,13 @@ final class PiPIslandController: NSObject, ObservableObject, AVPictureInPictureC
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            if pip.isPictureInPicturePossible {
-                pip.startPictureInPicture()
-                self.hint = "已悬浮 · 手指按住窗口拖到任意位置"
-            } else {
-                self.hint = "启动中…若失败，先播一段音频再点一次"
+            Task { @MainActor in
+                if pip.isPictureInPicturePossible {
+                    pip.startPictureInPicture()
+                    self.hint = "已悬浮 · 手指按住窗口拖到任意位置"
+                } else {
+                    self.hint = "启动中…若失败，先播一段音频再点一次"
+                }
             }
         }
     }
