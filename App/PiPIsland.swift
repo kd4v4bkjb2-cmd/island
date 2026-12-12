@@ -60,25 +60,27 @@ final class SilentKeeper {
 // MARK: - 胶囊尺寸
 
 enum PillSize: String, CaseIterable, Identifiable {
-    case wide  = "宽胶囊"
-    case mid   = "中胶囊"
-    case slim  = "窄胶囊"
-    case dot   = "圆点"
+    case island = "灵动岛"
+    case wide   = "宽胶囊"
+    case mid    = "中胶囊"
+    case slim   = "窄胶囊"
+    case dot    = "圆点"
 
     var id: String { rawValue }
 
     var size: CGSize {
         switch self {
-        case .wide: return CGSize(width: 371, height: 96)
-        case .mid:  return CGSize(width: 300, height: 84)
-        case .slim: return CGSize(width: 220, height: 70)
-        case .dot:  return CGSize(width: 64,  height: 64)
+        case .island: return CGSize(width: 126, height: 37)   // 14 Pro 真岛尺寸
+        case .wide:   return CGSize(width: 371, height: 96)
+        case .mid:    return CGSize(width: 300, height: 84)
+        case .slim:   return CGSize(width: 220, height: 70)
+        case .dot:    return CGSize(width: 64,  height: 64)
         }
     }
 
     var compact: Bool {
         switch self {
-        case .slim, .dot: return true
+        case .island, .slim, .dot: return true
         default: return false
         }
     }
@@ -105,7 +107,7 @@ struct IslandPill: View {
             if size == .dot {
                 icon
             } else {
-                HStack(spacing: size.compact ? 8 : 11) {
+                HStack(spacing: size.compact ? 6 : 11) {
                     icon
                     if !size.compact {
                         VStack(alignment: .leading, spacing: 1) {
@@ -119,10 +121,10 @@ struct IslandPill: View {
                                 .lineLimit(1)
                         }
                     }
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
                     rightSide
                 }
-                .padding(.horizontal, size.compact ? 12 : 16)
+                .padding(.horizontal, pad)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -153,27 +155,54 @@ struct IslandPill: View {
         return String(format: "%d:%02d", m, sec)
     }
 
+    /// 图标与字号随尺寸缩放，37pt 高的真岛尺寸也放得下
+    private var iconSide: CGFloat {
+        switch size {
+        case .dot:    return 34
+        case .island: return 24
+        case .slim:   return 26
+        default:      return 30
+        }
+    }
+    private var glyphSize: CGFloat { iconSide * 0.5 }
+    private var pad: CGFloat {
+        switch size {
+        case .island, .dot: return 7
+        case .slim:         return 12
+        default:            return 16
+        }
+    }
+
+    private var labelFont: CGFloat {
+        switch size {
+        case .island: return 13
+        case .dot:    return 12
+        case .slim:   return 14
+        default:      return 17
+        }
+    }
+
     @ViewBuilder private var icon: some View {
         switch mode {
         case .music:
-            RoundedRectangle(cornerRadius: size == .dot ? 10 : 8)
+            RoundedRectangle(cornerRadius: iconSide * 0.27)
                 .fill(LinearGradient(colors: [.red, .orange, .purple],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: size == .dot ? 34 : 30, height: size == .dot ? 34 : 30)
+                .frame(width: iconSide, height: iconSide)
         case .delivery:
             ZStack {
                 Circle().fill(Color.orange.opacity(0.18))
-                    .frame(width: size == .dot ? 38 : 34, height: size == .dot ? 38 : 34)
+                    .frame(width: iconSide, height: iconSide)
                 Image(systemName: "bicycle")
-                    .font(.system(size: size == .dot ? 17 : 15, weight: .semibold))
+                    .font(.system(size: glyphSize, weight: .semibold))
                     .foregroundStyle(.orange)
             }
         case .timer:
             ZStack {
                 Circle().fill(Color.orange.opacity(0.18))
-                    .frame(width: size == .dot ? 38 : 34, height: size == .dot ? 38 : 34)
+                    .frame(width: iconSide, height: iconSide)
                 Image(systemName: "timer")
-                    .font(.system(size: size == .dot ? 17 : 15, weight: .semibold))
+                    .font(.system(size: glyphSize, weight: .semibold))
                     .foregroundStyle(.orange)
             }
         }
@@ -189,11 +218,11 @@ struct IslandPill: View {
             }
         } else if delivered {
             Text("已送达")
-                .font(.system(size: size == .slim ? 14 : 17, weight: .semibold, design: .rounded))
+                .font(.system(size: labelFont, weight: .semibold, design: .rounded))
                 .foregroundStyle(.green)
         } else {
             Text(remainingText)
-                .font(.system(size: size == .slim ? 15 : 19, weight: .semibold, design: .rounded))
+                .font(.system(size: labelFont + 2, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.orange)
         }
@@ -572,7 +601,9 @@ struct PiPIslandView: View {
                         .font(.caption2).foregroundStyle(.secondary)
 
                     Text("已知限制").font(.caption.weight(.semibold)).padding(.top, 4)
-                    Text("• 窗口圆角由系统决定，比真岛略大")
+                    Text("• 窗口圆角由系统决定，比例按你选的尺寸，绝对大小系统会放大到最小可读值")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text("• 想要 126×37 的绝对尺寸只能是应用内模拟，系统级画中画不允许")
                         .font(.caption2).foregroundStyle(.secondary)
                     Text("• 锁屏时不显示，只在解锁状态悬浮")
                         .font(.caption2).foregroundStyle(.secondary)
