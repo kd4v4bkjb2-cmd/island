@@ -5,16 +5,19 @@ import UIKit
 
 // =====================================================================
 // 顶部悬浮胶囊（iPhone 14 可用）
-// iOS 不给画中画窗口暴露坐标 API：位置只能用手拖，拖到哪停哪，
-// 贴边会自动吸附，系统会记住上次位置。所以这里做的是——
-//   1) 四种尺寸随便选
-//   2) 静音音频保活，切到任何 App 都不掉
-//   3) 拖拽完全交给系统，手感就是原生的
+//
+// 关键点：AVPictureInPictureVideoCallViewController 只渲染视频图层，
+// SwiftUI 视图层级不会被画出来 —— 之前那条黑条就是这么来的。
+// 所以这里改成「自渲染帧」方案：
+//   1) ImageRenderer 把胶囊画面画成位图
+//   2) 位图塞进 CVPixelBuffer，包成 CMSampleBuffer
+//   3) 用 AVSampleBufferDisplayLayer 播放，画中画显示的就是我们画的像素
+//   4) 位置仍由系统决定：只能手拖，贴边吸附，系统记住上次位置
 // =====================================================================
 
 // MARK: - 静音保活
-// PiP 依赖活跃的音频会话；没有持续音频，切后台几秒就被系统回收。
-// 这里用 AVAudioEngine 循环播放一段全零 PCM 缓冲（完全静音，不占音量）。
+// 画中画依赖活跃的音频会话；没有持续音频，切后台几秒就被系统回收。
+// AVAudioEngine 循环播放一段全零 PCM（完全静音，不占音量、听不到）。
 
 final class SilentKeeper {
     static let shared = SilentKeeper()
@@ -142,6 +145,14 @@ struct IslandPill: View {
         }
     }
 
+    /// 倒计时字符串：逐帧渲染时每帧重算，预览页由 TimelineView 每秒刷新
+    private var remainingText: String {
+        let s = max(0, Int(countdown.timeIntervalSinceNow.rounded()))
+        let m = s / 60
+        let sec = s % 60
+        return String(format: "%d:%02d", m, sec)
+    }
+
     @ViewBuilder private var icon: some View {
         switch mode {
         case .music:
@@ -181,98 +192,229 @@ struct IslandPill: View {
                 .font(.system(size: size == .slim ? 14 : 17, weight: .semibold, design: .rounded))
                 .foregroundStyle(.green)
         } else {
-            Text(timerInterval: range(countdown), countsDown: true, showsHours: false)
+            Text(remainingText)
                 .font(.system(size: size == .slim ? 15 : 19, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.orange)
         }
     }
+}
 
-    private func range(_ d: Date) -> ClosedRange<Date> {
-        let n = Date()
-        return n...max(d, n.addingTimeInterval(1))
+// MARK: - 帧泵：SwiftUI 画面 → 视频帧
+
+@MainActor
+final class FramePump {
+
+    let layer = AVSampleBufferDisplayLayer()
+    private var timer: Timer?
+    private var builder: () -> AnyView = { AnyView(Color.black) }
+    private var pixelSize = CGSize(width: 742, height: 192)
+    private var timebase: CMTimebase?
+    private let scale: CGFloat = 2
+
+    init() {
+        layer.videoGravity = .resize
+        layer.backgroundColor = UIColor.black.cgColor
+        layer.isOpaque = true
+
+        var tb: CMTimebase?
+        let st = CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
+                                                 sourceClock: CMClockGetHostTimeClock(),
+                                                 timebaseOut: &tb)
+        if st == noErr, let timebase = tb {
+            CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(timebase, rate: 1.0)
+            layer.controlTimebase = timebase
+            self.timebase = timebase
+        }
+    }
+
+    func configure(size: CGSize, builder: @escaping () -> AnyView) {
+        self.pixelSize = CGSize(width: size.width * scale, height: size.height * scale)
+        self.builder = builder
+    }
+
+    func start() {
+        stopTimer()
+        render()
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.render() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func stop() {
+        stopTimer()
+        layer.flushAndRemoveImage()
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    // MARK: 渲染
+
+    private func render() {
+        let w = pixelSize.width / scale
+        let h = pixelSize.height / scale
+        let renderer = ImageRenderer(content: builder().frame(width: w, height: h))
+        renderer.scale = scale
+        renderer.isOpaque = true
+        guard let cg = renderer.cgImage else { return }
+        guard let sample = makeSampleBuffer(from: cg) else { return }
+        if layer.status == .failed { layer.flush() }
+        layer.enqueue(sample)
+    }
+
+    private func makeSampleBuffer(from image: CGImage) -> CMSampleBuffer? {
+        let w = Int(pixelSize.width)
+        let h = Int(pixelSize.height)
+        guard w > 0, h > 0 else { return nil }
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        var pbOut: CVPixelBuffer?
+        let cs = CVPixelBufferCreate(kCFAllocatorDefault, w, h,
+                                     kCVPixelFormatType_32BGRA,
+                                     attrs as CFDictionary, &pbOut)
+        guard cs == kCVReturnSuccess, let pb = pbOut else { return nil }
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+
+        guard let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb),
+                                  width: w, height: h,
+                                  bitsPerComponent: 8,
+                                  bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                            | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+
+        ctx.setFillColor(UIColor.black.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        // 视频像素行序是自上而下，CG 坐标系是自下而上，这里翻转一次
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var fdOut: CMFormatDescription?
+        let fs = CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
+                                                             imageBuffer: pb,
+                                                             formatDescriptionOut: &fdOut)
+        guard fs == noErr, let fd = fdOut else { return nil }
+
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 2),
+                                        presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                        decodeTimeStamp: .invalid)
+        var sbOut: CMSampleBuffer?
+        let ss = CMSampleBufferCreateForImageBuffer(allocator: kCFAllocatorDefault,
+                                                   imageBuffer: pb,
+                                                   dataReady: true,
+                                                   makeDataReadyCallback: nil,
+                                                   refcon: nil,
+                                                   formatDescription: fd,
+                                                   sampleTiming: &timing,
+                                                   sampleBufferOut: &sbOut)
+        guard ss == noErr, let sb = sbOut else { return nil }
+        return sb
     }
 }
 
 // MARK: - 画中画控制器
 
 @MainActor
-final class PiPIslandController: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+final class PiPIslandController: NSObject, ObservableObject,
+                                 AVPictureInPictureControllerDelegate,
+                                 AVPictureInPictureSampleBufferPlaybackDelegate {
 
     @Published var active = false
     @Published var hint = "未启动"
 
+    private let pump = FramePump()
     private var pip: AVPictureInPictureController?
-    private var contentVC: AVPictureInPictureVideoCallViewController?
-    private var possibleObs: NSKeyValueObservation?
+    private var retryTimer: Timer?
+    private var attempts = 0
 
-    func start(in sourceView: UIView, content: AnyView, size: CGSize) {
+    func start(in host: UIView, content: @escaping () -> AnyView, size: CGSize) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             hint = "此设备不支持画中画"
             return
         }
 
+        stop()
+
         SilentKeeper.shared.start()
 
-        let vc = AVPictureInPictureVideoCallViewController()
-        vc.preferredContentSize = size
-        vc.view.backgroundColor = .black
-        vc.view.clipsToBounds = true
+        // 视频层挂到一个真实存在于屏幕上的视图里（尺寸很小，看不见）
+        pump.layer.removeFromSuperlayer()
+        pump.layer.frame = CGRect(x: 0, y: 0, width: 8, height: 8)
+        host.layer.masksToBounds = true
+        host.layer.addSublayer(pump.layer)
 
-        let host = UIHostingController(rootView: content)
-        host.view.backgroundColor = .black
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-        vc.addChild(host)
-        vc.view.addSubview(host.view)
-        NSLayoutConstraint.activate([
-            host.view.leadingAnchor.constraint(equalTo: vc.view.leadingAnchor),
-            host.view.trailingAnchor.constraint(equalTo: vc.view.trailingAnchor),
-            host.view.topAnchor.constraint(equalTo: vc.view.topAnchor),
-            host.view.bottomAnchor.constraint(equalTo: vc.view.bottomAnchor)
-        ])
-        host.didMove(toParent: vc)
-        contentVC = vc
+        pump.configure(size: size, builder: content)
+        pump.start()
 
         let source = AVPictureInPictureController.ContentSource(
-            activeVideoCallSourceView: sourceView,
-            contentViewController: vc
+            sampleBufferDisplayLayer: pump.layer,
+            playbackDelegate: self
         )
+        let p = AVPictureInPictureController(contentSource: source)
+        p.delegate = self
+        p.canStartPictureInPictureAutomaticallyFromInline = true
+        pip = p
 
-        let pip = AVPictureInPictureController(contentSource: source)
-        pip.delegate = self
-        pip.canStartPictureInPictureAutomaticallyFromInline = true
-        self.pip = pip
-
-        possibleObs = pip.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in
-                guard let self, let p = self.pip else { return }
-                if p.isPictureInPicturePossible, !p.isPictureInPictureActive {
-                    p.startPictureInPicture()
-                }
-            }
+        attempts = 0
+        tryStart()
+        let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tryStart() }
         }
+        RunLoop.main.add(t, forMode: .common)
+        retryTimer = t
+    }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            Task { @MainActor in
-                if pip.isPictureInPicturePossible {
-                    pip.startPictureInPicture()
-                    self.hint = "已悬浮 · 手指按住窗口拖到任意位置"
-                } else {
-                    self.hint = "启动中…若失败，先播一段音频再点一次"
-                }
-            }
+    private func tryStart() {
+        guard let p = pip else { returnStop(); return }
+        attempts += 1
+
+        if p.isPictureInPictureActive {
+            hint = "已悬浮 · 手指按住窗口拖到任意位置"
+            returnStop()
+            return
+        }
+        if p.isPictureInPicturePossible {
+            p.startPictureInPicture()
+            hint = "已悬浮 · 手指按住窗口拖到任意位置"
+            returnStop()
+            return
+        }
+        if attempts > 30 {
+            hint = "没能启动：请确认 设置 → 通用 → 画中画 已开启"
+            returnStop()
         }
     }
 
+    private func returnStop() {
+        retryTimer?.invalidate()
+        retryTimer = nil
+    }
+
     func stop() {
+        returnStop()
         pip?.stopPictureInPicture()
         pip = nil
-        contentVC = nil
-        possibleObs = nil
+        pump.stop()
+        pump.layer.removeFromSuperlayer()
         SilentKeeper.shared.stop()
         active = false
         hint = "已停止"
     }
+
+    // MARK: AVPictureInPictureControllerDelegate
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
         Task { @MainActor in
@@ -294,6 +436,31 @@ final class PiPIslandController: NSObject, ObservableObject, AVPictureInPictureC
             self.hint = "启动失败：\(error.localizedDescription)"
         }
     }
+
+    // MARK: AVPictureInPictureSampleBufferPlaybackDelegate
+
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .zero, duration: .positiveInfinity)
+    }
+
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool {
+        false
+    }
+
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController,
+                                                didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController,
+                                                skipByInterval skipInterval: CMTime,
+                                                completion completionHandler: @escaping () -> Void) {
+        completionHandler()
+    }
+
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {}
+
+    nonisolated func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(_ c: AVPictureInPictureController) -> Bool {
+        false
+    }
 }
 
 // MARK: - 锚点视图
@@ -302,7 +469,7 @@ final class AnchorBox { static var view: UIView? }
 
 struct PiPAnchor: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
-        let v = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
+        let v = UIView(frame: CGRect(x: 0, y: 0, width: 8, height: 8))
         v.backgroundColor = .clear
         v.isUserInteractionEnabled = false
         AnchorBox.view = v
@@ -317,6 +484,7 @@ struct PiPIslandView: View {
     @StateObject private var ctl = PiPIslandController()
     @State private var mode: PillMode = .delivery
     @State private var size: PillSize = .wide
+    @State private var endDate = Date().addingTimeInterval(28 * 60)
 
     var body: some View {
         VStack(spacing: 14) {
@@ -337,10 +505,13 @@ struct PiPIslandView: View {
             .padding(.horizontal)
 
             VStack(spacing: 8) {
-                IslandPill(mode: mode, size: size, countdown: Date().addingTimeInterval(28 * 60))
-                    .frame(width: size.size.width, height: size.size.height)
-                    .clipShape(RoundedRectangle(cornerRadius: min(size.size.height / 2, 40), style: .continuous))
-                    .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    IslandPill(mode: mode, size: size, countdown: endDate)
+                        .frame(width: size.size.width, height: size.size.height)
+                        .clipShape(RoundedRectangle(cornerRadius: min(size.size.height / 2, 40),
+                                                    style: .continuous))
+                        .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
+                }
                 Text("预览 · 实际尺寸 1:1")
                     .font(.caption2).foregroundStyle(.secondary)
             }
@@ -355,11 +526,17 @@ struct PiPIslandView: View {
             HStack(spacing: 10) {
                 Button {
                     guard let v = AnchorBox.view else { return }
+                    let fixed = mode
+                    let fixedSize = size
+                    let fixedEnd = Date().addingTimeInterval(28 * 60)
+                    endDate = fixedEnd
                     ctl.start(in: v,
-                              content: AnyView(IslandPill(mode: mode,
-                                                          size: size,
-                                                          countdown: Date().addingTimeInterval(28 * 60))),
-                              size: size.size)
+                              content: {
+                                  AnyView(IslandPill(mode: fixed,
+                                                     size: fixedSize,
+                                                     countdown: fixedEnd))
+                              },
+                              size: fixedSize.size)
                 } label: {
                     Label("启动悬浮胶囊", systemImage: "pip.enter")
                         .frame(maxWidth: .infinity).padding(.vertical, 12)
@@ -376,7 +553,7 @@ struct PiPIslandView: View {
             }
             .padding(.horizontal)
 
-            PiPAnchor().frame(width: 2, height: 2)
+            PiPAnchor().frame(width: 8, height: 8)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 7) {
@@ -399,7 +576,9 @@ struct PiPIslandView: View {
                         .font(.caption2).foregroundStyle(.secondary)
                     Text("• 锁屏时不显示，只在解锁状态悬浮")
                         .font(.caption2).foregroundStyle(.secondary)
-                    Text("• 上架 App Store 会被拒，自签 / AltStore / TrollStore 正常使用")
+                    Text("• 画中画暂停/播放按钮可能出现在窗口上，属于系统行为")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text("• 上架 App Store 会被拒，自签 / SideStore / TrollStore 正常使用")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
