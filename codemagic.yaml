@@ -7,21 +7,37 @@ workflows:
       xcode: latest
     scripts:
       - name: Install XcodeGen
-        script: brew install xcodegen
-      - name: Generate Xcode project
-        script: xcodegen generate
-      - name: Archive unsigned
         script: |
           set -e
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen || brew upgrade xcodegen
+          fi
+          xcodegen --version
+      - name: Generate Xcode project
+        script: |
+          set -e
+          xcodegen generate
+          ls -d *.xcodeproj
+      - name: Archive unsigned
+        script: |
+          set +e
+          set -o pipefail
           xcodebuild archive \
             -project DynamicIslandDemo.xcodeproj \
             -scheme DynamicIslandDemo \
             -configuration Release \
             -sdk iphoneos \
             -archivePath build/App.xcarchive \
+            -destination 'generic/platform=iOS' \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee xcode.log
+          RC=$?
+          echo "==================== ERRORS ===================="
+          grep -E "error:" xcode.log | sort -u | head -40
+          echo "==================== END ======================="
+          exit $RC
       - name: Package IPA
         script: |
           set -e
@@ -31,3 +47,4 @@ workflows:
           ls -lh DynamicIslandDemo.ipa
     artifacts:
       - build/DynamicIslandDemo.ipa
+      - xcode.log
